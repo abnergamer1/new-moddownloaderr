@@ -27,7 +27,6 @@ Quick setup:
 mkdir ~/bin
 cd ~/bin
 git clone https://github.com/abnergamer1/new-moddownloaderr
-ln -s moddownloaderr/moddownloaderr
 ```
 
 ### Usage

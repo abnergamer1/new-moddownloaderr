@@ -56,8 +56,23 @@ Mod Downloaderr options:
        random      Ramdom module from entire archive
    -a <artist>     Search in artist database
    -m <module>     Search in module database (Title and Filename)
-   -g [<genrenum>] Download a specific genre. Either enter the modarchive.org
-                     genres number, or select from a list.
+   -g <genrenum>   Download a specific genre. Enter the modarchive.org
+                     genre number (use -h to list them via echo_genres).
+   -r <n> [<m>]    Only keep modules whose rating falls in this range (0-10).
+                     One number: exact rating only, e.g. -r 7 keeps only
+                       modules rated exactly 7.
+                     Two numbers: inclusive range, e.g. -r 2 5 keeps
+                       ratings 2 through 5. -r 7 10 behaves like the old
+                       "7 or higher". -r 0 5 behaves like "5 or lower".
+                     Works with -g and -s alike. Unrated modules are
+                     always excluded when -r is used.
+   -f <ext> [<ext> ...]
+                   Only download modules with these file extensions.
+                     Every word after -f (up to the next flag) is one
+                     format, e.g. -f it mptm xm mod. Case-insensitive;
+                     a leading "." or "*." is ignored. Works with every
+                     mode and combines with -r. Quote it if you write
+                     "*.it" so the shell doesn't expand the glob.
    -d              Enable debug message output.
 
 Hint: Use + symbol instead blankspaces in search strings.
@@ -132,6 +147,58 @@ EOF
 }
 
 
+
+# Format filter (-f). The download URLs look like
+#   https://api.modarchive.org/downloads.php?moduleid=123#name.ext
+# so the real filename (the same text shown in the listing's
+# <a class="standard-link"> link) is whatever follows the "#".
+# filter_by_format keeps only URLs whose filename ends in one of the
+# extensions in $FORMATREGEX (e.g. "it|mptm|xm|mod"); with no -f it
+# passes everything through untouched.
+filter_by_format()
+{
+  if [ -z "$FORMATREGEX" ]; then
+    cat
+  else
+    grep -iE "#[^#]*\.(${FORMATREGEX})\$"
+  fi
+}
+
+# Same check for a single filename (used by random mode).
+format_matches()
+{
+  [ -z "$FORMATREGEX" ] && return 0
+  echo "$1" | grep -qiE "\.(${FORMATREGEX})\$"
+}
+
+# Reads a raw modarchive listing page on stdin and prints only the
+# downloads.php URLs whose "Rated X / Y" value falls within
+# [$RATEMIN, $RATEMAX] (inclusive). Unrated modules are always dropped.
+# Relies on each result being wrapped in its own <tr>...</tr> block,
+# which is how every modarchive.org listing (genre, section, search,
+# artist) renders results as of 2026-07.
+filter_by_rating()
+{
+  awk -v minr="$RATEMIN" -v maxr="$RATEMAX" '
+    /<tr>/ { inrow=1; url=""; rating=""; next }
+    inrow {
+      if (match($0, /https:\/\/api\.modarchive\.org\/downloads\.php\?moduleid=[0-9]+#[^"]+/)) {
+        url = substr($0, RSTART, RLENGTH)
+      }
+      if (match($0, /Rated<\/a> [0-9]+ \/ [0-9]+/)) {
+        s = substr($0, RSTART, RLENGTH)
+        split(s, parts, " ")
+        rating = parts[2]
+      }
+      if ($0 ~ /Unrated<\/a>/) { rating = "" }
+    }
+    /<\/tr>/ {
+      if (url != "" && rating != "" && (rating+0) >= (minr+0) && (rating+0) <= (maxr+0)) print url
+      inrow = 0
+    }
+  '
+}
+
 create_playlist()
 {
   PLAYLIST=""
@@ -139,7 +206,11 @@ create_playlist()
   # TODO implement moddownloaderr instance specific download playlists
 
   if [ -z "$PAGES" ]; then
-    PLAYLIST=$(wget -o /dev/null -O - "${MODURL}" | grep href | sed 's/href=/\n/g' | sed 's/>/\n/g' | grep downloads.php | sed 's/\"//g' | sed 's/'\''//g'|cut -d " " -f 1| uniq)
+    if [ -n "$RATEMIN" ]; then
+      PLAYLIST=$(wget -o /dev/null -O - "${MODURL}" | filter_by_rating)
+    else
+      PLAYLIST=$(wget -o /dev/null -O - "${MODURL}" | grep href | sed 's/href=/\n/g' | sed 's/>/\n/g' | grep downloads.php | sed 's/\"//g' | sed 's/'\''//g'|cut -d " " -f 1| uniq)
+    fi
   else
     echo "Need to download ${PAGES} pages of results. This may take a while..."
     for (( PLPAGE = 1; PLPAGE <= PAGES; PLPAGE ++ ))
@@ -147,16 +218,23 @@ create_playlist()
       (( PERCENT = PLPAGE * 100 / PAGES ))
       echo -ne "${PERCENT}% completed\r"
       PLPAGEARG="&page=$PLPAGE";
-      LIST=$(wget -o /dev/null -O - "${MODURL}${PLPAGEARG}"| grep href | sed 's/href=/\n/g' | sed 's/>/\n/g' | grep downloads.php | sed 's/\"//g' | sed 's/'\''//g'|cut -d " " -f 1| uniq )
+      if [ -n "$RATEMIN" ]; then
+        LIST=$(wget -o /dev/null -O - "${MODURL}${PLPAGEARG}" | filter_by_rating)
+      else
+        LIST=$(wget -o /dev/null -O - "${MODURL}${PLPAGEARG}"| grep href | sed 's/href=/\n/g' | sed 's/>/\n/g' | grep downloads.php | sed 's/\"//g' | sed 's/'\''//g'|cut -d " " -f 1| uniq )
+      fi
       PLAYLIST=$(printf "${PLAYLIST}\n${LIST}")
     done
     echo ""
   fi
   [ ! -d /tmp/moddownloaderr ] && mkdir /tmp/moddownloaderr;
+  # Used only to explain an empty queue: how many modules were left
+  # after the rating filter, before the -f format filter
+  PRE_FORMAT_COUNT=$(echo "$PLAYLIST" | sed '/^$/d' | wc -l)
   if [ -z $SHUFFLE ]; then
-    echo "$PLAYLIST" | sed '/^$/d' > $PLAYLISTFILE
+    echo "$PLAYLIST" | sed '/^$/d' | filter_by_format > $PLAYLISTFILE
   else
-    echo "$PLAYLIST" | sed '/^$/d' | awk 'BEGIN { srand() } { print rand() "\t" $0 }' | sort -n | cut -f2- > $PLAYLISTFILE
+    echo "$PLAYLIST" | sed '/^$/d' | filter_by_format | awk 'BEGIN { srand() } { print rand() "\t" $0 }' | sort -n | cut -f2- > $PLAYLISTFILE
   fi
 }
 
@@ -209,7 +287,7 @@ echo "ModArchive Downloaderr"
 
 TRACKSMAXNUM=9999
 
-while getopts ":hrm:n:a:s:p:gd" OPTION
+while getopts ":hm:n:a:s:p:g:r:f:d" OPTION
 do
   case $OPTION in
     h)
@@ -298,22 +376,50 @@ do
       ;;
 
     g)
-      GENRENUM=${@:$OPTIND}
-      if [ -z $GENRENUM ]; then
+      GENRENUM=$OPTARG
+      if [ -z "${possiblegenres[$GENRENUM]}" ]; then
+        echo "Unknown genre number: $GENRENUM"
         echo_genres
-        echo "What genre do you wish to download? (enter a number from above)"
-        GENRENUM=0
-        while [ -z "${possiblegenres[$GENRENUM]}" ]
-        do
-          read -p "> " GENRENUM
-          [ -z "${possiblegenres[$GENRENUM]}" ] && printf '\e[A\e[K'
-        done
+        exit 1
       fi
       [ $MDDEBUG ] && echo DEBUG genrenum: $GENRENUM
       echo You have selected to download: ${possiblegenres[$GENRENUM]}
       set_modpath
       MODURL="http://modarchive.org/index.php?query=${GENRENUM}&request=search&search_type=genre"
       pages_parse
+      ;;
+
+    f)
+      FORMATS="$OPTARG"
+      # Every following word up to the next flag is another format
+      while [[ -n "${!OPTIND}" && "${!OPTIND}" != -* ]]; do
+        FORMATS="$FORMATS ${!OPTIND}"
+        OPTIND=$((OPTIND + 1))
+      done
+      # lowercase, then keep only letters/digits/spaces ("*.IT" -> "it")
+      FORMATS=$(echo "$FORMATS" | tr 'A-Z' 'a-z' | tr -cd 'a-z0-9 ')
+      FORMATREGEX=$(echo $FORMATS | sed 's/ /|/g')
+      if [ -z "$FORMATREGEX" ]; then
+        echo "No valid format given to -f (example: -f it xm mod)"
+        exit 1
+      fi
+      [ $MDDEBUG ] && echo DEBUG formats: $FORMATS "(regex: $FORMATREGEX)"
+      ;;
+
+    r)
+      RATEMIN=$OPTARG
+      NEXTARG="${!OPTIND}"
+      if [[ -n "$NEXTARG" && "$NEXTARG" != -* && "$NEXTARG" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+        RATEMAX=$NEXTARG
+        OPTIND=$((OPTIND + 1))
+      else
+        RATEMAX=$RATEMIN
+      fi
+      # Allow either order, e.g. "-r 7 2" behaves the same as "-r 2 7"
+      if (( $(echo "$RATEMIN > $RATEMAX" | bc -l) )); then
+        TMP=$RATEMIN; RATEMIN=$RATEMAX; RATEMAX=$TMP
+      fi
+      [ $MDDEBUG ] && echo DEBUG rating range: $RATEMIN - $RATEMAX
       ;;
 
     ?)
@@ -336,6 +442,17 @@ if [ -z $RANDOMSONG ]; then
   [ $MDDEBUG ] && echo DEBUG playlist file: $PLAYLISTFILE
   TRACKSFOUND=$(wc -l ${PLAYLISTFILE} | cut -d " " -f 1)
   echo "There are ${TRACKSFOUND} tracks in the download queue"
+  if [ "$TRACKSFOUND" -eq 0 ]; then
+    echo "Nothing to download: no module matched your filters."
+    [ -n "$RATEMIN" ] && echo "  - rating filter : $RATEMIN to $RATEMAX (Unrated modules are always excluded)"
+    [ -n "$FORMATREGEX" ] && echo "  - format filter : $FORMATS"
+    if [ -n "$RATEMIN" ] && [ "$PRE_FORMAT_COUNT" -eq 0 ]; then
+      echo "  The rating filter already left 0 modules - try a wider range."
+    elif [ -n "$FORMATREGEX" ]; then
+      echo "  $PRE_FORMAT_COUNT module(s) passed the rating step but none had the requested format(s)."
+    fi
+    exit 0
+  fi
   [ $MDDEBUG ] && echo
   TFLEN=${#TRACKSFOUND}
   [ $MDDEBUG ] && echo DEBUG tracks found number columns: $TFLEN
@@ -360,7 +477,18 @@ while [ $LOOP = "true" ]; do
     [ $TRACKSFOUND -gt 0 ] && [ $COUNTER -gt $TRACKSFOUND ] && LOOP="false"
   fi
 
+  if [ -z "$SONGURL" ]; then
+    echo " - could not get a module URL, skipping"
+    [ -n "$RANDOMSONG" ] && sleep 2
+    continue
+  fi
   MODFILE=$(echo "$SONGURL" | cut -d "#" -f 2)
+  # Random mode isn't pre-filtered by a playlist, so check the format here
+  if [ -n "$RANDOMSONG" ] && ! format_matches "$MODFILE"; then
+    echo " - skipping $MODFILE (format not requested)"
+    sleep 1
+    continue
+  fi
   if [ ! -e "${MODPATH}/${MODFILE}" ]; then
     echo "/$TRACKSFOUND - Downloading $SONGURL to $MODPATH/$MODFILE";
     wget -o /dev/null -O "${MODPATH}/${MODFILE}" "$SONGURL";

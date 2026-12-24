@@ -9,7 +9,7 @@ Based on the modarchive script by Fernando Sancho AKA 'toptnc' - https://github.
 0.3 - mostly about fixing genre downloads
 0.4 - a major bugfix and further polishing
 0.5 - added flag/condition mixing and flags
-      -f and -r, plus a Powersheel port
+      -f and -r, plus a Powershell port
 
 ### Install 
 Required packages:
